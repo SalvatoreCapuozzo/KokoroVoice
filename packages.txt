@@ -1,0 +1,4 @@
+espeak-ng
+tesseract-ocr
+tesseract-ocr-eng
+tesseract-ocr-ita

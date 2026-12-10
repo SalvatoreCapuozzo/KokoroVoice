@@ -1,0 +1,10 @@
+Flask
+pypdf
+EbookLib
+beautifulsoup4
+streamlit==1.66.0
+kokoro>=0.9.4,<1
+soundfile
+PyMuPDF
+pytesseract
+Pillow
