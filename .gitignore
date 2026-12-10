@@ -5,3 +5,6 @@ __pycache__/
 .env
 .streamlit/secrets.toml
 cads.pdf
+
+# generated speech, served by Streamlit static serving
+static/audio/

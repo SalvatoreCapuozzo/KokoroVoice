@@ -1,5 +1,8 @@
 [server]
 maxUploadSize = 30
+# Serves ./static at app/static/. The reader streams generated speech from
+# static/audio/<random token>/ so audio never travels through reruns.
+enableStaticServing = true
 
 [theme]
 base = "light"

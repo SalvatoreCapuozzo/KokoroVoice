@@ -1,0 +1,264 @@
+"""Background Kokoro synthesis, one chunk at a time.
+
+Each job covers one reader section with one voice and one mood. A worker
+thread renders chunks in reading order, starting at the listener's position
+and staying at most LOOKAHEAD chunks ahead of them. Every finished chunk is
+written as an MP3 under ``static/audio/<random token>/`` together with a
+``manifest.json`` that the player polls. Streamlit serves that folder because
+``server.enableStaticServing`` is on. Tokens are random, so a job's URL cannot
+be guessed from the book.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+
+MODEL_ID = "hexgrad/Kokoro-82M"
+SAMPLE_RATE = 24_000
+LOOKAHEAD = 6            # chunks generated ahead of the listener
+MAX_JOBS = 24            # jobs kept on disk across all sessions
+JOB_TTL_SECONDS = 3 * 3600
+AUDIO_ROOT = Path(__file__).resolve().parent / "static" / "audio"
+URL_ROOT = "app/static/audio"
+
+MOOD_SPEED = {
+    "natural": 1.0, "warm": 0.96, "calm": 0.90, "serious": 0.94, "solemn": 0.84,
+    "light": 1.04, "funny": 1.08, "dramatic": 0.90, "mysterious": 0.88,
+    "energetic": 1.12, "reflective": 0.88, "storyteller": 0.96,
+}
+
+_inference_lock = threading.Lock()
+_registry_lock = threading.Lock()
+_pipelines: dict[str, object] = {}
+_model = None
+_model_ready = threading.Event()
+_jobs: dict[str, "Job"] = {}
+
+
+def pipeline_code(voice: str) -> str:
+    """Kokoro language code: Italian voices start with i, British with b."""
+    if voice.startswith(("if_", "im_")):
+        return "i"
+    if voice.startswith(("bf_", "bm_")):
+        return "b"
+    return "a"
+
+
+def _pipeline(code: str):
+    """Load Kokoro once per process and share the model between languages."""
+    global _model
+    if code not in _pipelines:
+        from kokoro import KModel, KPipeline
+
+        if _model is None:
+            _model = KModel(repo_id=MODEL_ID).eval()
+        _pipelines[code] = KPipeline(lang_code=code, model=_model, repo_id=MODEL_ID)
+    return _pipelines[code]
+
+
+def synthesize(text: str, voice: str, speed: float, pause: float) -> tuple[bytes, str, float]:
+    """Render text to audio. Returns (bytes, file extension, seconds of audio)."""
+    import numpy as np
+    import soundfile as sf
+
+    pieces = []
+    with _inference_lock:
+        pipeline = _pipeline(pipeline_code(voice))
+        _model_ready.set()
+        for result in pipeline(text, voice=voice, speed=speed):
+            audio = result.audio if hasattr(result, "audio") else result[2]
+            if audio is None:
+                continue
+            if hasattr(audio, "detach"):
+                audio = audio.detach().cpu().numpy()
+            pieces.append(np.asarray(audio, dtype=np.float32).reshape(-1))
+    if not pieces:
+        raise RuntimeError("The voice model returned no audio.")
+    samples = np.concatenate(pieces + [np.zeros(int(SAMPLE_RATE * pause), dtype=np.float32)])
+    buffer = io.BytesIO()
+    try:
+        sf.write(buffer, samples, SAMPLE_RATE, format="MP3")
+        extension = "mp3"
+    except Exception:  # noqa: BLE001 - libsndfile builds without MP3 fall back to WAV
+        buffer = io.BytesIO()
+        sf.write(buffer, samples, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        extension = "wav"
+    return buffer.getvalue(), extension, len(samples) / SAMPLE_RATE
+
+
+class Job:
+    def __init__(self, key: str, chunks: list[dict], voice: str, mood: str):
+        self.key = key
+        self.token = secrets.token_urlsafe(18)
+        self.dir = AUDIO_ROOT / self.token
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.texts = [chunk["text"] for chunk in chunks]
+        self.pauses = [0.45 if i + 1 < len(chunks) and chunks[i + 1]["para"] else 0.18 for i in range(len(chunks))]
+        self.voice = voice
+        self.speed = MOOD_SPEED.get(mood, 1.0)
+        self.ready: dict[int, str] = {}
+        self.failed: dict[int, str] = {}
+        self.listen = 0
+        self.working: int | None = None
+        self.rate = None          # seconds of compute per character
+        self.paused = False
+        self.thread: threading.Thread | None = None
+        self.cond = threading.Condition()
+        self.last_access = time.time()
+        self._write_manifest()
+
+    @property
+    def url(self) -> str:
+        return f"{URL_ROOT}/{self.token}/"
+
+    def request(self, index: int) -> None:
+        """Make sure audio from ``index`` onwards is being prepared."""
+        with self.cond:
+            self.listen = max(0, min(index, len(self.texts)))
+            self.paused = False
+            self.last_access = time.time()
+            if self.thread is None:
+                self.thread = threading.Thread(target=self._run, name=f"kokoro-{self.token[:6]}", daemon=True)
+                self.thread.start()
+            self.cond.notify_all()
+            self._write_manifest()
+
+    def retry(self, index: int) -> None:
+        with self.cond:
+            self.failed.clear()
+        self.request(index)
+
+    def pause(self) -> None:
+        """Stop generating new chunks until the next request."""
+        with self.cond:
+            self.paused = True
+            self.cond.notify_all()
+
+    def _next_index(self) -> int | None:
+        if self.paused:
+            return None
+        for index in range(self.listen, min(len(self.texts), self.listen + LOOKAHEAD + 1)):
+            if index not in self.ready and index not in self.failed:
+                return index
+        return None
+
+    def _run(self) -> None:
+        while True:
+            with self.cond:
+                index = self._next_index()
+                if index is None:
+                    self.working = None
+                    self._write_manifest()
+                    self.cond.wait(timeout=90)
+                    if self._next_index() is None:
+                        self.thread = None
+                        return
+                    continue
+                self.working = index
+                self._write_manifest()
+            text = self.texts[index]
+            started = time.monotonic()
+            try:
+                data, extension, _seconds = synthesize(text, self.voice, self.speed, self.pauses[index])
+                name = f"{index}.{extension}"
+                (self.dir / name).write_bytes(data)
+            except Exception as error:  # noqa: BLE001 - reported to the player through the manifest
+                with self.cond:
+                    self.failed[index] = str(error)[:200] or error.__class__.__name__
+                    self.working = None
+                    self._write_manifest()
+                continue
+            spent = time.monotonic() - started
+            with self.cond:
+                per_char = spent / max(20, len(text))
+                self.rate = per_char if self.rate is None else self.rate * 0.6 + per_char * 0.4
+                self.ready[index] = name
+                self.working = None
+                self._write_manifest()
+
+    def _write_manifest(self) -> None:
+        if self.failed:
+            status = "error"
+        elif len(self.ready) == len(self.texts):
+            status = "done"
+        elif self.working is not None:
+            status = "generating" if _model_ready.is_set() else "loading"
+        else:
+            status = "idle"
+        manifest = {
+            "status": status,
+            "total": len(self.texts),
+            "ready": {str(i): name for i, name in self.ready.items()},
+            "working": self.working,
+            "workingChars": len(self.texts[self.working]) if self.working is not None else 0,
+            "rate": self.rate,
+            "error": next(iter(self.failed.values()), None),
+            "updated": time.time(),
+        }
+        if not self.dir.exists():
+            return
+        temporary = self.dir / "manifest.json.tmp"
+        temporary.write_text(json.dumps(manifest), encoding="utf-8")
+        os.replace(temporary, self.dir / "manifest.json")
+
+    def discard(self) -> None:
+        with self.cond:
+            self.paused = True
+            self.cond.notify_all()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def job_key(book_id: str, section_index: int, chunks: list[dict], voice: str, mood: str) -> str:
+    digest = hashlib.sha256("\x1f".join(chunk["text"] for chunk in chunks).encode("utf-8")).hexdigest()[:16]
+    return f"{book_id}:{section_index}:{digest}:{voice}:{mood}"
+
+
+def get_job(book_id: str, section_index: int, chunks: list[dict], voice: str, mood: str) -> Job:
+    """Return the job for this section, voice, and mood, creating it if needed.
+
+    Jobs are shared across sessions, so the same book read with the same voice
+    reuses audio that is already on disk.
+    """
+    key = job_key(book_id, section_index, chunks, voice, mood)
+    with _registry_lock:
+        job = _jobs.get(key)
+        if job is None or not job.dir.exists():
+            job = Job(key, chunks, voice, mood)
+            _jobs[key] = job
+        job.last_access = time.time()
+        _evict_locked()
+    return job
+
+
+def find_job(token: str) -> Job | None:
+    with _registry_lock:
+        return next((job for job in _jobs.values() if job.token == token), None)
+
+
+def _evict_locked() -> None:
+    now = time.time()
+    stale = [key for key, job in _jobs.items() if now - job.last_access > JOB_TTL_SECONDS]
+    by_age = sorted(_jobs, key=lambda key: _jobs[key].last_access)
+    stale += by_age[: max(0, len(_jobs) - MAX_JOBS)]
+    for key in set(stale):
+        _jobs.pop(key).discard()
+
+
+def clean_audio_root() -> None:
+    """Remove audio folders left over from an earlier server process."""
+    AUDIO_ROOT.mkdir(parents=True, exist_ok=True)
+    known = {job.token for job in _jobs.values()}
+    for folder in AUDIO_ROOT.iterdir():
+        if folder.is_dir() and folder.name not in known:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+clean_audio_root()

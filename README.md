@@ -4,13 +4,15 @@ PDF, EPUB, and text reader with Kokoro open-weight text-to-speech. The Streamlit
 
 ## Deploy on Streamlit Community Cloud
 
-1. Push `streamlit_app.py`, `desktop_app.py`, `main.html`, `requirements.txt`, `packages.txt`, `.streamlit/config.toml`, `.gitignore`, and this README to a public GitHub repository.
+1. Push the repository to a public GitHub repository. The Streamlit app needs `streamlit_app.py`, `player.py`, `reader_text.py`, `voice_engine.py`, `utils.py`, the `assets/` and `static/` folders, `requirements.txt`, `packages.txt`, and `.streamlit/config.toml`.
 2. In Streamlit Community Cloud, create an app from that repository and set **Main file path** to `streamlit_app.py`.
 3. Choose Python 3.12 in Advanced settings.
 
 The model weights are downloaded from Hugging Face when speech is first generated; they are not stored in this repository. The app uses Kokoro-82M under its Apache-2.0 license. Italian and English voices are available. The mood tabs change speaking pace; they do not reliably change emotional expression. The first generation can take longer while the model and voice weights download.
 
-Books, generated audio, and reading progress in the Streamlit app live only in that visitor's current session. They are held in app memory and disappear when the session ends or the app restarts. OCR begins automatically on PDF pages that have no usable text. The app supports Italian and English OCR.
+Reading starts on its own. The app splits the current chapter into paragraphs (long paragraphs into groups of sentences) and Kokoro renders them one at a time in a background thread. The first paragraph plays as soon as it is ready, and the next few are prepared while you listen. Changing the voice or mood regenerates from the paragraph you are on. Progress is saved automatically when a paragraph finishes playing; a PDF page counts as read once all of its paragraphs have played.
+
+Books and reading progress in the Streamlit app live only in that visitor's current session, in app memory. Generated speech is written as MP3 files under `static/audio/<random token>/` and served through Streamlit's static file serving (`server.enableStaticServing`), so the player can fetch new paragraphs without interrupting playback. The tokens are random and not derived from the book. Audio folders are deleted after three hours without use, when more than 24 are kept, or when the app restarts. OCR begins automatically on PDF pages that have no usable text. The app supports Italian and English OCR.
 
 Community Cloud has shared CPU and memory limits. Kokoro is a small open-weight model, but public traffic and large books can still make synthesis slow or run into those limits. The upload limit is 30 MB.
 
