@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
 from pathlib import Path
+
+# Tesseract starts one OpenMP thread per host core; Community Cloud gives ~2 CPUs.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 import streamlit as st
 
@@ -167,15 +171,20 @@ def run_pdf_ocr(data: bytes, pages: list[dict], language: str, progress, label: 
     import pytesseract
     from PIL import Image
 
-    pdf = fitz.open(stream=data, filetype="pdf")
     targets = [page for page in pages if scan_page(page)]
-    for completed, page_record in enumerate(targets, start=1):
-        progress.progress(completed / max(1, len(targets)), text=f"{label} · {completed}/{len(targets)}")
-        page = pdf.load_page(page_record["number"] - 1)
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
-        image = Image.open(io.BytesIO(pixmap.tobytes("png")))
-        page_record["text"] = pytesseract.image_to_string(image, lang=language).strip()
-        page_record["ocr"] = True
+    with fitz.open(stream=data, filetype="pdf") as pdf:
+        for completed, page_record in enumerate(targets, start=1):
+            progress.progress(completed / max(1, len(targets)), text=f"{label} · {completed}/{len(targets)}")
+            # Grayscale at 1.5x is enough for OCR and a third of the memory of
+            # RGB; hand the pixels to PIL directly instead of encoding a PNG.
+            pixmap = pdf.load_page(page_record["number"] - 1).get_pixmap(
+                matrix=fitz.Matrix(1.5, 1.5), colorspace=fitz.csGRAY, alpha=False,
+            )
+            image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+            del pixmap
+            page_record["text"] = pytesseract.image_to_string(image, lang=language).strip()
+            page_record["ocr"] = True
+            image.close()
 
 
 def read_upload(raw: bytes, file_name: str, ocr_language: str, ui_language: str) -> dict:
@@ -316,7 +325,10 @@ def process_uploads(ui_language: str) -> None:
             continue
         else:
             try:
-                parsed = read_upload(raw, uploaded.name, st.session_state.source_language, ui_language)
+                # Hold speech generation while parsing: Kokoro and PDF/OCR
+                # peaking together is what exceeded Community Cloud's memory.
+                with voice_engine.paused_generation():
+                    parsed = read_upload(raw, uploaded.name, st.session_state.source_language, ui_language)
             except Exception as error:  # noqa: BLE001 - malformed books and OCR errors belong in the app UI
                 message = str(error) or (t["ocr_failed"] if Path(uploaded.name).suffix.lower() == ".pdf" else t["no_text"])
                 st.session_state.upload_errors[error_key] = message

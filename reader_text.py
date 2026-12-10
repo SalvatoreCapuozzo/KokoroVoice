@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import re
 
-CHUNK_TARGET = 240        # preferred upper bound for one synthesized chunk
-CHUNK_HARD_LIMIT = 380    # never send more than this many characters at once
+CHUNK_TARGET = 200        # preferred upper bound for one synthesized chunk
+CHUNK_HARD_LIMIT = 300    # never send more; Kokoro's memory grows with chunk length
 PDF_PAGES_PER_PART = 12   # long PDF sections are split into parts of this size
 TEXT_CHARS_PER_PART = 20_000
 

@@ -11,6 +11,7 @@ be guessed from the book.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ import sys
 import threading
 import time
 import types
+from contextlib import contextmanager
 from pathlib import Path
 
 MODEL_ID = "hexgrad/Kokoro-82M"
@@ -57,12 +59,42 @@ if _state is None:
     _state.model_ready = threading.Event()
     _state.jobs = {}
     sys.modules["_kokorovoice_state"] = _state
+if not hasattr(_state, "work"):
+    _state.work = threading.Condition()
+    _state.worker = None
+    _state.holds = 0
+    _state.busy = False
 
 _inference_lock = _state.inference_lock
 _registry_lock = _state.registry_lock
 _pipelines: dict[str, object] = _state.pipelines
 _model_ready = _state.model_ready
 _jobs: dict[str, "Job"] = _state.jobs
+
+
+def _glibc():
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+
+        return ctypes.CDLL("libc.so.6")
+    except OSError:
+        return None
+
+
+_libc = _glibc()
+if _libc is not None and not getattr(_state, "arenas_capped", False):
+    # glibc gives threads their own malloc arenas, which torch fills and never
+    # returns. Two arenas are plenty for this app (M_ARENA_MAX is -8).
+    _libc.mallopt(-8, 2)
+    _state.arenas_capped = True
+
+
+def _release_memory() -> None:
+    """Hand freed memory back to the OS (Linux only)."""
+    if _libc is not None:
+        _libc.malloc_trim(0)
 
 
 def pipeline_code(voice: str) -> str:
@@ -87,7 +119,15 @@ def _pipeline(code: str):
             except RuntimeError:  # already fixed once torch has run parallel work
                 pass
             started = time.monotonic()
-            _state.model = KModel(repo_id=MODEL_ID).eval()
+            # Kokoro reads the whole checkpoint into RAM and then copies it into
+            # the model, so the weights briefly exist twice. Memory-mapping the
+            # file cuts that peak by ~250 MB, which matters on Community Cloud.
+            original_load = torch.load
+            torch.load = functools.partial(original_load, mmap=True)
+            try:
+                _state.model = KModel(repo_id=MODEL_ID).eval()
+            finally:
+                torch.load = original_load
             log.warning("Kokoro model loaded in %.1f s (torch threads: %d)", time.monotonic() - started, TORCH_THREADS)
         _pipelines[code] = KPipeline(lang_code=code, model=_state.model, repo_id=MODEL_ID)
     return _pipelines[code]
@@ -124,6 +164,9 @@ def synthesize(text: str, voice: str, speed: float, pause: float) -> tuple[bytes
 
 
 class Job:
+    """One section read with one voice and mood. Holds no thread of its own:
+    the single shared worker (see ``_worker``) renders chunks for every job."""
+
     def __init__(self, key: str, chunks: list[dict], voice: str, mood: str):
         self.key = key
         self.token = secrets.token_urlsafe(18)
@@ -139,10 +182,9 @@ class Job:
         self.working: int | None = None
         self.rate = None          # seconds of compute per character
         self.paused = False
-        self.thread: threading.Thread | None = None
-        self.cond = threading.Condition()
         self.last_access = time.time()
-        self._write_manifest()
+        self.last_request = 0.0
+        self.write_manifest()
 
     @property
     def url(self) -> str:
@@ -150,28 +192,25 @@ class Job:
 
     def request(self, index: int) -> None:
         """Make sure audio from ``index`` onwards is being prepared."""
-        with self.cond:
+        with _state.work:
             self.listen = max(0, min(index, len(self.texts)))
             self.paused = False
-            self.last_access = time.time()
-            if self.thread is None:
-                self.thread = threading.Thread(target=self._run, name=f"kokoro-{self.token[:6]}", daemon=True)
-                self.thread.start()
-            self.cond.notify_all()
-            self._write_manifest()
+            self.last_access = self.last_request = time.time()
+            self.write_manifest()
+            _state.work.notify_all()
+        _ensure_worker()
 
     def retry(self, index: int) -> None:
-        with self.cond:
+        with _state.work:
             self.failed.clear()
         self.request(index)
 
     def pause(self) -> None:
         """Stop generating new chunks until the next request."""
-        with self.cond:
+        with _state.work:
             self.paused = True
-            self.cond.notify_all()
 
-    def _next_index(self) -> int | None:
+    def next_index(self) -> int | None:
         if self.paused:
             return None
         for index in range(self.listen, min(len(self.texts), self.listen + LOOKAHEAD + 1)):
@@ -179,48 +218,15 @@ class Job:
                 return index
         return None
 
-    def _run(self) -> None:
-        while True:
-            with self.cond:
-                index = self._next_index()
-                if index is None:
-                    self.working = None
-                    self._write_manifest()
-                    self.cond.wait(timeout=90)
-                    if self._next_index() is None:
-                        self.thread = None
-                        return
-                    continue
-                self.working = index
-                self._write_manifest()
-            text = self.texts[index]
-            started = time.monotonic()
-            try:
-                data, extension, _seconds = synthesize(text, self.voice, self.speed, self.pauses[index])
-                name = f"{index}.{extension}"
-                (self.dir / name).write_bytes(data)
-            except Exception as error:  # noqa: BLE001 - reported to the player through the manifest
-                log.exception("Speech generation failed for chunk %d (voice %s)", index, self.voice)
-                with self.cond:
-                    self.failed[index] = str(error)[:200] or error.__class__.__name__
-                    self.working = None
-                    self._write_manifest()
-                continue
-            spent = time.monotonic() - started
-            with self.cond:
-                per_char = spent / max(20, len(text))
-                self.rate = per_char if self.rate is None else self.rate * 0.6 + per_char * 0.4
-                self.ready[index] = name
-                self.working = None
-                self._write_manifest()
-
-    def _write_manifest(self) -> None:
+    def write_manifest(self) -> None:
         if self.failed:
             status = "error"
         elif len(self.ready) == len(self.texts):
             status = "done"
         elif self.working is not None:
             status = "generating" if _model_ready.is_set() else "loading"
+        elif self.next_index() is not None:
+            status = "queued"
         else:
             status = "idle"
         manifest = {
@@ -240,10 +246,84 @@ class Job:
         os.replace(temporary, self.dir / "manifest.json")
 
     def discard(self) -> None:
-        with self.cond:
+        with _state.work:
             self.paused = True
-            self.cond.notify_all()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _pick_locked() -> tuple[Job | None, int | None]:
+    """Most recently requested job with work left, and its next chunk."""
+    if _state.holds:
+        return None, None
+    best, best_index = None, None
+    for job in list(_jobs.values()):
+        index = job.next_index()
+        if index is not None and (best is None or job.last_request > best.last_request):
+            best, best_index = job, index
+    return best, best_index
+
+
+def _worker() -> None:
+    """The only thread that runs Kokoro. One long-lived thread keeps torch in a
+    single malloc arena; a thread per job made memory grow on Linux."""
+    while True:
+        with _state.work:
+            job, index = _pick_locked()
+            while job is None:
+                _state.work.wait(timeout=60)
+                job, index = _pick_locked()
+            job.working = index
+            job.write_manifest()
+            _state.busy = True
+        text = job.texts[index]
+        started = time.monotonic()
+        try:
+            data, extension, _seconds = synthesize(text, job.voice, job.speed, job.pauses[index])
+            name = f"{index}.{extension}"
+            (job.dir / name).write_bytes(data)
+        except Exception as error:  # noqa: BLE001 - reported to the player through the manifest
+            log.exception("Speech generation failed for chunk %d (voice %s)", index, job.voice)
+            with _state.work:
+                job.failed[index] = str(error)[:200] or error.__class__.__name__
+                job.working = None
+                job.write_manifest()
+            continue
+        finally:
+            with _state.work:
+                _state.busy = False
+                _state.work.notify_all()
+            _release_memory()
+        spent = time.monotonic() - started
+        with _state.work:
+            per_char = spent / max(20, len(text))
+            job.rate = per_char if job.rate is None else job.rate * 0.6 + per_char * 0.4
+            job.ready[index] = name
+            job.working = None
+            job.write_manifest()
+
+
+def _ensure_worker() -> None:
+    with _state.work:
+        if _state.worker is None or not _state.worker.is_alive():
+            _state.worker = threading.Thread(target=_worker, name="kokoro-worker", daemon=True)
+            _state.worker.start()
+
+
+@contextmanager
+def paused_generation():
+    """Hold speech generation (after the current chunk) during memory-heavy
+    work such as PDF parsing and OCR, so the two never peak together."""
+    with _state.work:
+        _state.holds += 1
+        # Let a chunk (or the model load) that is already running finish first.
+        _state.work.wait_for(lambda: not _state.busy, timeout=120)
+    try:
+        yield
+    finally:
+        with _state.work:
+            _state.holds -= 1
+            _state.work.notify_all()
+        _release_memory()
 
 
 def job_key(book_id: str, section_index: int, chunks: list[dict], voice: str, mood: str) -> str:
