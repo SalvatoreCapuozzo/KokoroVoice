@@ -14,18 +14,24 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import secrets
 import shutil
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 MODEL_ID = "hexgrad/Kokoro-82M"
 SAMPLE_RATE = 24_000
-LOOKAHEAD = 6            # chunks generated ahead of the listener
+LOOKAHEAD = 4            # chunks generated ahead of the listener
 MAX_JOBS = 24            # jobs kept on disk across all sessions
 JOB_TTL_SECONDS = 3 * 3600
+# Community Cloud containers get about 2 CPUs, but os.cpu_count() reports the
+# host. Torch would start one thread per host core and starve the web server.
+TORCH_THREADS = int(os.environ.get("KOKORO_TORCH_THREADS", "2"))
 AUDIO_ROOT = Path(__file__).resolve().parent / "static" / "audio"
 URL_ROOT = "app/static/audio"
 
@@ -35,12 +41,28 @@ MOOD_SPEED = {
     "energetic": 1.12, "reflective": 0.88, "storyteller": 0.96,
 }
 
-_inference_lock = threading.Lock()
-_registry_lock = threading.Lock()
-_pipelines: dict[str, object] = {}
-_model = None
-_model_ready = threading.Event()
-_jobs: dict[str, "Job"] = {}
+log = logging.getLogger("kokorovoice")
+
+# Streamlit re-imports this module when its source changes (e.g. after a git
+# pull on Community Cloud) without restarting the process. Keep the model,
+# locks, and jobs in an object that survives re-imports, so a code update
+# never loads a second copy of the model or orphans running jobs.
+_state = sys.modules.get("_kokorovoice_state")
+if _state is None:
+    _state = types.ModuleType("_kokorovoice_state")
+    _state.inference_lock = threading.Lock()
+    _state.registry_lock = threading.Lock()
+    _state.pipelines = {}
+    _state.model = None
+    _state.model_ready = threading.Event()
+    _state.jobs = {}
+    sys.modules["_kokorovoice_state"] = _state
+
+_inference_lock = _state.inference_lock
+_registry_lock = _state.registry_lock
+_pipelines: dict[str, object] = _state.pipelines
+_model_ready = _state.model_ready
+_jobs: dict[str, "Job"] = _state.jobs
 
 
 def pipeline_code(voice: str) -> str:
@@ -54,13 +76,20 @@ def pipeline_code(voice: str) -> str:
 
 def _pipeline(code: str):
     """Load Kokoro once per process and share the model between languages."""
-    global _model
     if code not in _pipelines:
+        import torch
         from kokoro import KModel, KPipeline
 
-        if _model is None:
-            _model = KModel(repo_id=MODEL_ID).eval()
-        _pipelines[code] = KPipeline(lang_code=code, model=_model, repo_id=MODEL_ID)
+        if _state.model is None:
+            torch.set_num_threads(TORCH_THREADS)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:  # already fixed once torch has run parallel work
+                pass
+            started = time.monotonic()
+            _state.model = KModel(repo_id=MODEL_ID).eval()
+            log.warning("Kokoro model loaded in %.1f s (torch threads: %d)", time.monotonic() - started, TORCH_THREADS)
+        _pipelines[code] = KPipeline(lang_code=code, model=_state.model, repo_id=MODEL_ID)
     return _pipelines[code]
 
 
@@ -171,6 +200,7 @@ class Job:
                 name = f"{index}.{extension}"
                 (self.dir / name).write_bytes(data)
             except Exception as error:  # noqa: BLE001 - reported to the player through the manifest
+                log.exception("Speech generation failed for chunk %d (voice %s)", index, self.voice)
                 with self.cond:
                     self.failed[index] = str(error)[:200] or error.__class__.__name__
                     self.working = None
@@ -261,4 +291,8 @@ def clean_audio_root() -> None:
             shutil.rmtree(folder, ignore_errors=True)
 
 
-clean_audio_root()
+if not getattr(_state, "cleaned", False):
+    # Only on the first import in this process: on a re-import, the folders
+    # belong to jobs that are still running.
+    clean_audio_root()
+    _state.cleaned = True

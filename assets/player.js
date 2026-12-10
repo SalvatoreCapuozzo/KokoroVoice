@@ -171,6 +171,8 @@ class Reader {
     this.base = data.base;
     this.manifest = null;
     this.expiredSent = false;
+    this.pollFailures = 0;
+    this.unreachable = false;
     for (const url of this.blobs.values()) URL.revokeObjectURL(url);
     this.blobs.clear();
     this.audio.pause();
@@ -463,20 +465,38 @@ class Reader {
     if (!job) return;
     const run = async () => {
       if (job !== this.job) return;
+      let failed = false;
       try {
         const response = await fetch(`${this.base}manifest.json?t=${Date.now()}`, { cache: "no-store" });
         if (job !== this.job) return;
         if (response.status === 404) {
           // The server dropped this audio (restart or cleanup): ask for a new job.
+          failed = true;
           if (!this.expiredSent) { this.expiredSent = true; this.send({ type: "at", index: this.cur }); }
         } else if (response.ok) {
-          this.onManifest(await response.json());
+          // A proxy may answer an unknown path with an HTML page: that is a
+          // failure too, not a manifest.
+          this.onManifest(JSON.parse(await response.text()));
+          this.pollFailures = 0;
+        } else {
+          failed = true;
         }
-      } catch (error) { /* network hiccup: try again */ }
+      } catch (error) {
+        failed = true;
+      }
       if (job !== this.job) return;
+      if (failed) {
+        this.pollFailures = (this.pollFailures || 0) + 1;
+        if (this.pollFailures === 8) {
+          console.warn(`KokoroVoice: cannot read ${this.base}manifest.json — is server.enableStaticServing on?`);
+          this.unreachable = true;
+          this.renderStatus();
+        }
+      }
       if (this.manifest && this.manifest.status === "done") return;
       const busy = this.waiting || (this.manifest && ["loading", "generating"].includes(this.manifest.status));
-      this.pollTimer = setTimeout(run, document.hidden ? 4000 : busy ? 700 : 2000);
+      const backoff = failed ? Math.min(8000, 700 * 2 ** Math.min(4, this.pollFailures)) : 0;
+      this.pollTimer = setTimeout(run, backoff || (document.hidden ? 4000 : busy ? 700 : 2000));
     };
     run();
   }
@@ -506,6 +526,10 @@ class Reader {
     const total = this.chunks.length;
     const ready = m.ready ? Object.keys(m.ready).length : 0;
     if (!total) { this.setStatus(L.empty || "", null); return; }
+    if (this.unreachable && !this.manifest) {
+      this.setStatus(L.unreachable || "Audio not reachable", null, "error");
+      return;
+    }
     if (m.status === "error" && (this.waiting || !this.readyName(this.cur))) {
       this.setStatus(L.error || "Error", null, "error");
       return;

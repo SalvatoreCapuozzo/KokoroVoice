@@ -6,7 +6,9 @@ PDF, EPUB, and text reader with Kokoro open-weight text-to-speech. The Streamlit
 
 1. Push the repository to a public GitHub repository. The Streamlit app needs `streamlit_app.py`, `player.py`, `reader_text.py`, `voice_engine.py`, `utils.py`, the `assets/` and `static/` folders, `requirements.txt`, `packages.txt`, and `.streamlit/config.toml`.
 2. In Streamlit Community Cloud, create an app from that repository and set **Main file path** to `streamlit_app.py`.
-3. Choose Python 3.12 in Advanced settings.
+3. Choose Python 3.12 in Advanced settings. Kokoro 0.9.4 supports Python 3.10–3.12 only. Community Cloud sets the Python version when an app is created, so an app already deployed on a newer Python has to be deleted and redeployed to change it.
+
+Speech is generated with 2 torch threads, matching Community Cloud's CPU limit. Set the `KOKORO_TORCH_THREADS` environment variable to change this on a larger machine.
 
 The model weights are downloaded from Hugging Face when speech is first generated; they are not stored in this repository. The app uses Kokoro-82M under its Apache-2.0 license. Italian and English voices are available. The mood tabs change speaking pace; they do not reliably change emotional expression. The first generation can take longer while the model and voice weights download.
 
