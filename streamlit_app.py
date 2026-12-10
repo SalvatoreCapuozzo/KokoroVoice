@@ -12,7 +12,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from app import (
+from utils import (
     extract_epub,
     extract_pdf,
     extract_text_sections,
